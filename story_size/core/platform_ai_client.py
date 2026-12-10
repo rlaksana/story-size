@@ -525,9 +525,19 @@ DEVOPS ANALYSIS FACTORS:
                     "content": prompt
                 }
             ],
-            "max_tokens": 3000,
+            # Reasoning models spend the completion budget on reasoning tokens.
+            # 8000 was enough for most docs, but a doc that reasons deeply
+            # (pay-cycle/prorata analysis) hit finish_reason="length" and
+            # returned no content at all. The proxy accepts up to 32000.
+            "max_tokens": 16000,
             "temperature": 0.2,
             "tools": [],  # Disable tool usage - return text only
+            # The proxy maps MODEL_NAME=common to MiniMax-M3.1-Flash, which
+            # REJECTS thinking.type="disabled" (HTTP 429: "requires adaptive
+            # thinking"). Bound the reasoning with an explicit budget instead,
+            # so the model may still think but always has room for the
+            # strict-JSON answer inside max_tokens.
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
         }
 
         # Handle system prompt for OpenAI-style vs Anthropic-style
@@ -544,7 +554,7 @@ DEVOPS ANALYSIS FACTORS:
                 self.llm_config.get("endpoint"),
                 headers=self.headers,
                 json=data,
-                timeout=60 # Add timeout
+                timeout=180 # longer reasoning runs need more than 60s
             )
             response.raise_for_status()
             result = response.json()
@@ -553,7 +563,13 @@ DEVOPS ANALYSIS FACTORS:
             content_str = ""
             if 'content' in result:
                 if isinstance(result['content'], list) and len(result['content']) > 0:
-                    content_str = result['content'][0].get('text', '')
+                    # the model may answer with a leading "thinking" block, and
+                    # content[0] then carries no "text" key -> take the first
+                    # block that actually has text
+                    for block in result['content']:
+                        if isinstance(block, dict) and block.get('text'):
+                            content_str = block['text']
+                            break
                 elif isinstance(result['content'], str):
                     content_str = result['content']
             elif 'choices' in result and len(result['choices']) > 0:
@@ -591,25 +607,42 @@ DEVOPS ANALYSIS FACTORS:
         text = re.sub(r'<thinking>.*?</thinking>', '', text, flags=re.DOTALL)
 
         # 2. Try to find json code blocks
-        json_match = re.search(r'```json\s*(.*?)\s*```', text, re.DOTALL)
-        if json_match:
-            content = json_match.group(1)
+        json_matches = list(re.finditer(r'```json\s*(.*?)\s*```', text, re.DOTALL))
+        if json_matches:
+            # Prefer the last (most complete) JSON block
+            content = json_matches[-1].group(1)
         else:
-            # Try generic code blocks
-            code_match = re.search(r'```\s*(.*?)\s*```', text, re.DOTALL)
-            if code_match:
-                content = code_match.group(1)
+            # Try generic code blocks — prefer the last one
+            code_matches = list(re.finditer(r'```\s*(.*?)\s*```', text, re.DOTALL))
+            if code_matches:
+                content = code_matches[-1].group(1)
             else:
                 content = text
 
         content = content.strip()
 
-        # 3. Final fallback: find first { and last }
-        if not (content.startswith('{') and content.endswith('}')):
-            start_idx = content.find('{')
-            end_idx = content.rfind('}') + 1
-            if start_idx != -1 and end_idx > start_idx:
+        # 3. Always find first complete JSON object by matching brace depth.
+        #    Content may falsely appear to end with '}' (closing an inner object)
+        #    while extra trailing text remains; depth matching avoids truncation.
+        start_idx = content.find('{')
+        if start_idx != -1:
+            depth = 0
+            end_idx = -1
+            for i in range(start_idx, len(content)):
+                if content[i] == '{':
+                    depth += 1
+                elif content[i] == '}':
+                    depth -= 1
+                    if depth == 0:
+                        end_idx = i + 1
+                        break
+            if end_idx > start_idx:
                 content = content[start_idx:end_idx]
+            else:
+                # Fall back to old heuristic if depth matching fails
+                end_idx = content.rfind('}') + 1
+                if end_idx > start_idx:
+                    content = content[start_idx:end_idx]
 
         # 4. Clean common issues
         # Note: Only `\'` is genuinely illegal in JSON. Other backslash sequences
@@ -630,14 +663,30 @@ DEVOPS ANALYSIS FACTORS:
         try:
             return json.loads(content)
         except json.JSONDecodeError as e:
-            # Try to fix unescaped newlines in strings
+            # Try to fix unescaped newlines in string values
             try:
-                # This is a bit risky but can help with large text blocks
-                # Replace newlines within quotes
-                def fix_newlines(match):
-                    return match.group(0).replace('\n', '\\n').replace('\r', '\\r')
+                def fix_unescaped_newlines(s: str) -> str:
+                    """Character-by-character: escape literal newlines inside JSON string values."""
+                    result = []
+                    i = 0
+                    in_string = False
+                    while i < len(s):
+                        ch = s[i]
+                        if ch == '"' and (i == 0 or s[i - 1] != '\\'):
+                            in_string = not in_string
+                            result.append(ch)
+                        elif in_string and ch in ('\n', '\r'):
+                            # Escape literal newline inside a string value
+                            if ch == '\n':
+                                result.append('\\n')
+                            else:
+                                result.append('\\r')
+                        else:
+                            result.append(ch)
+                        i += 1
+                    return ''.join(result)
 
-                fixed_content = re.sub(r'"[^"]*"', fix_newlines, content, flags=re.DOTALL)
+                fixed_content = fix_unescaped_newlines(content)
                 return json.loads(fixed_content)
             except:
                 pass

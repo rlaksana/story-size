@@ -54,6 +54,9 @@ class PlatformDirectories(BaseModel):
     mobile_dir: Optional[Path] = None
     devops_dir: Optional[Path] = None
     unified_dir: Optional[Path] = None  # For backward compatibility
+    # Monorepo support
+    repo_dir: Optional[Path] = None  # Root directory for monorepo
+    projects: List[str] = []  # Project names within monorepo to analyze
 
 class PlatformCodeSummary(BaseModel):
     platform: str

@@ -133,7 +133,7 @@ def main():
     # without editing this file.
     base_path = os.environ.get(
         "BACKLOG_BASE_PATH",
-        r"D:\Data\Management\Backlog\MVP 6.8 - Andal Payroll",
+        r"D:\Data\Management\Backlog\MVP 7.7 - Andal Payroll",
     )
 
     print("=" * 60)

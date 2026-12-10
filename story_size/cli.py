@@ -14,7 +14,10 @@ if sys.platform == 'win32':
     sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
 
 # Load environment variables from .env file
-load_dotenv()
+# override=True: .env is the authoritative source for this project, so a stale
+# shell-level ZAI_API_KEY (e.g. a placeholder from a previous session) must not
+# win over the value committed locally to .env.
+load_dotenv(override=True)
 
 from story_size.config import load_config
 from story_size.core.docs_enhanced import read_documents_with_images
@@ -43,7 +46,11 @@ def main(
     devops_dir: Optional[Path] = typer.Option(None, "--devops-dir", help="DevOps/Infrastructure directory (Docker, K8s, CI/CD).", envvar="DEFAULT_DEVOPS_DIR"),
     docs_only: bool = typer.Option(False, "--docs-only", help="Analyze document only, without codebase analysis."),
 
-  
+    # Monorepo Support (NEW)
+    repo_dir: Optional[Path] = typer.Option(None, "--repo-dir", help="Monorepo root directory (e.g., PayMaster2016). Use with --projects.", envvar="DEFAULT_REPO_DIR"),
+    projects: Optional[str] = typer.Option(None, "--projects", help="Comma-separated project names to analyze in monorepo (e.g., Andal.PayMaster,Andal.PayMaster.UI)."),
+    list_projects: bool = typer.Option(False, "--list-projects", help="List all projects in the monorepo and exit."),
+
     # Analysis Options
     auto_detect_dirs: bool = typer.Option(False, "--auto-detect-dirs", help="Auto-detect platform directories from code-dir."),
     force_platforms: Optional[str] = typer.Option(None, "--force-platforms", help="Force analysis for specific platforms: frontend,backend,mobile,devops"),
@@ -66,6 +73,13 @@ def main(
     Examples:
     # Platform-specific directories (recommended)
     story-size --docs-dir docs/user-story-123/ --fe-dir frontend/ --be-dir backend/
+
+    # MONOREPO SUPPORT (.NET, etc.)
+    # List available projects in a monorepo
+    story-size --repo-dir D:/APM/PayMaster2016-git --list-projects
+
+    # Analyze specific projects in a monorepo
+    story-size --docs-dir docs/ --repo-dir D:/APM/PayMaster2016-git --projects "Andal.PayMaster,Andal.PayMaster.UI"
 
     # Auto-detect platform directories
     story-size --docs-dir docs/ --code-dir src/ --auto-detect-dirs
@@ -94,6 +108,29 @@ def main(
     # Show all estimation approaches
     story-size --docs-dir docs/ --fe-dir frontend/ --be-dir backend/ --show-all-estimates
     """
+
+    # Get repo_dir from environment variable if not provided (for monorepo)
+    if not repo_dir:
+        repo_dir_path = os.getenv("DEFAULT_REPO_DIR")
+        if repo_dir_path:
+            repo_dir = Path(repo_dir_path)
+
+    # Handle --list-projects flag FIRST (doesn't need docs_dir)
+    if list_projects:
+        if not repo_dir or not repo_dir.exists():
+            print("Error: --repo-dir is required (or set DEFAULT_REPO_DIR in .env file).")
+            raise typer.Exit(code=1)
+
+        resolver = DirectoryResolver()
+        projects_list = resolver.list_monorepo_projects(repo_dir)
+        print(f"\nProjects in monorepo: {repo_dir}")
+        print("-" * 50)
+        for i, proj in enumerate(projects_list, 1):
+            print(f"  {i}. {proj}")
+        print("-" * 50)
+        print(f"Total: {len(projects_list)} projects")
+        print("\nUse: --repo-dir <path> --projects \"Project1,Project2\"")
+        raise typer.Exit(code=0)
 
     # Get docs_dir from environment variable if not provided
     if not docs_dir:
@@ -139,12 +176,14 @@ def main(
         elif env_auto_save in ('false', '0', 'no', 'off'):
             auto_save = False
 
-  
     # Get code_dir from environment variable if not provided
     if not code_dir:
         code_dir_path = os.getenv("DEFAULT_REPO_PATH")
         if code_dir_path:
             code_dir = Path(code_dir_path)
+
+    # Parse projects list
+    parsed_projects = projects.split(',') if projects else None
 
     # Resolve platform directories
     resolver = DirectoryResolver()
@@ -154,7 +193,9 @@ def main(
         mobile_dir=mobile_dir,
         devops_dir=devops_dir,
         code_dir=code_dir,
-        auto_detect=auto_detect_dirs
+        auto_detect=auto_detect_dirs,
+        repo_dir=repo_dir,
+        projects=parsed_projects
     )
 
     # Read documents with image processing and OCR support
@@ -548,6 +589,7 @@ Story Size Estimator - Usage Examples
 ENVIRONMENT VARIABLES (.env file):
   DEFAULT_BACKLOG_PATH=../taiga-gitea-integration/backlog
   DEFAULT_REPO_PATH=../taiga-web
+  DEFAULT_REPO_DIR=D:/APM/PayMaster2016-git        # Monorepo root
   DEFAULT_FE_DIR=../taiga-web/frontend
   DEFAULT_BE_DIR=../taiga-web/backend
   DEFAULT_MOBILE_DIR=../taiga-web/mobile
@@ -557,6 +599,16 @@ ENVIRONMENT VARIABLES (.env file):
 
 PLATFORM-SPECIFIC ANALYSIS (Recommended):
   story-size --docs-dir docs/user-story-123/ --fe-dir frontend/ --be-dir backend/ --mobile-dir mobile/
+
+MONOREPO SUPPORT (.NET, Node.js, etc.):
+  # List all projects in a monorepo
+  story-size --repo-dir D:/APM/PayMaster2016-git --list-projects
+
+  # Analyze specific projects in a monorepo
+  story-size --docs-dir docs/ --repo-dir D:/APM/PayMaster2016-git --projects "Andal.PayMaster,Andal.PayMaster.UI"
+
+  # Analyze multiple .NET projects
+  story-size --docs-dir docs/ --repo-dir D:/APM/PayMaster2016-git --projects "Andal.Kharisma,Andal.Kharisma.UI"
 
 USE ENVIRONMENT VARIABLES:
   story-size

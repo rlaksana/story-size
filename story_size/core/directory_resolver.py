@@ -13,9 +13,15 @@ class DirectoryResolver:
         mobile_dir: Optional[Path] = None,
         devops_dir: Optional[Path] = None,
         code_dir: Optional[Path] = None,
-        auto_detect: bool = False
+        auto_detect: bool = False,
+        repo_dir: Optional[Path] = None,
+        projects: Optional[List[str]] = None
     ) -> PlatformDirectories:
         """Resolve and validate platform directories"""
+
+        # Handle monorepo mode
+        if repo_dir and projects:
+            return self.resolve_monorepo_projects(repo_dir, projects)
 
         if auto_detect and code_dir:
             return self.auto_detect_platforms(code_dir)
@@ -30,6 +36,112 @@ class DirectoryResolver:
         )
 
         return platform_dirs
+
+    def resolve_monorepo_projects(self, repo_dir: Path, projects: List[str]) -> PlatformDirectories:
+        """
+        Resolve monorepo projects to platform directories.
+
+        For .NET/C# monorepos like PayMaster2016:
+        - Andal.PayMaster.UI -> frontend (ASP.NET MVC)
+        - Andal.PayMaster -> backend (business logic)
+        - Andal.CommonLibrary.* -> shared libraries
+        """
+        platform_dirs = PlatformDirectories(
+            repo_dir=repo_dir,
+            projects=projects
+        )
+
+        # Analyze each project and categorize by platform
+        for project_name in projects:
+            project_path = repo_dir / project_name
+            if not project_path.exists():
+                print(f"Warning: Project '{project_name}' not found in '{repo_dir}'")
+                continue
+
+            # Detect project type and categorize
+            project_type = self._detect_project_type(project_path, project_name)
+
+            if project_type == "frontend":
+                if not platform_dirs.fe_dir:
+                    platform_dirs.fe_dir = project_path
+                else:
+                    # Add to unified if multiple FE projects
+                    platform_dirs.unified_dir = repo_dir
+            elif project_type == "backend":
+                if not platform_dirs.be_dir:
+                    platform_dirs.be_dir = project_path
+                else:
+                    platform_dirs.unified_dir = repo_dir
+
+        return platform_dirs
+
+    def _detect_project_type(self, project_path: Path, project_name: str) -> str:
+        """Detect project type based on name and contents"""
+
+        # .NET project type detection
+        dotnet_patterns = {
+            "frontend": ["UI", "Web", "Frontend", "Client", "MVC", "Blazor"],
+            "backend": ["API", "Service", "Core", "Business", "DataAccess", "Handler"],
+            "mobile": ["Mobile", "Xamarin", "MAUI"],
+            "devops": ["Deploy", "Build", "CI"]
+        }
+
+        # Check project name patterns first
+        for platform, patterns in dotnet_patterns.items():
+            for pattern in patterns:
+                if pattern.lower() in project_name.lower():
+                    return platform
+
+        # Check for UI files (ASP.NET, Razor, Blazor)
+        ui_indicators = [".cshtml", ".razor", ".blazor"]
+        for ext in ui_indicators:
+            if list(project_path.rglob(f"*{ext}")):
+                return "frontend"
+
+        # Check for API controllers
+        if list(project_path.rglob("*Controller.cs")):
+            return "backend"
+
+        # Check for data access
+        if list(project_path.rglob("*DataAccess*")) or list(project_path.rglob("*Repository*")):
+            return "backend"
+
+        # Default to backend for .NET class libraries and services
+        return "backend"
+
+    def list_monorepo_projects(self, repo_dir: Path) -> List[str]:
+        """List all projects in a monorepo"""
+        projects = []
+
+        # For .NET solutions
+        sln_files = list(repo_dir.glob("*.sln"))
+        if sln_files:
+            # Parse solution file to get projects
+            sln_file = sln_files[0]
+            try:
+                with open(sln_file, 'r', encoding='utf-8') as f:
+                    for line in f:
+                        if 'Project(' in line:
+                            # Extract project name from: Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Andal.PayMaster", "Andal.PayMaster\\Andal.PayMaster.csproj"
+                            parts = line.split('=')
+                            if len(parts) >= 2:
+                                name_part = parts[1].split(',')[0].strip().strip('"')
+                                projects.append(name_part)
+            except Exception as e:
+                print(f"Warning: Could not parse solution file: {e}")
+
+        # If no solution file, list directories with .csproj files
+        if not projects:
+            for csproj in repo_dir.rglob("*.csproj"):
+                # Get relative path and extract project name
+                rel_path = csproj.relative_to(repo_dir)
+                if len(rel_path.parts) > 1:
+                    # Project is in a subdirectory, use parent folder as project name
+                    projects.append(str(rel_path.parts[0]))
+                else:
+                    projects.append(csproj.stem)
+
+        return list(set(projects))
 
     def _validate_directory(self, directory: Optional[Path], platform: str) -> Optional[Path]:
         """Validate and return directory if it exists"""
